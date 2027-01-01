@@ -6,6 +6,18 @@ A lightweight Windows 11 desktop application written in Rust that captures Japan
 
 ---
 
+## Background & Engineering Refinements
+
+This is my **first public demo project**. While AI tools helped accelerate initial scaffolding, getting a live Japanese-to-Traditional-Chinese subtitle overlay to run smoothly and reliably on my **8-year-old laptop** took significant hands-on testing, debugging, and iterative design:
+
+- **Model & Hardware Right-Sizing**: Started with PLaMo 3 Translate 2B, benchmarked a smaller two-hop offline ONNX NMT pipeline (`ja → en → zh`, ultimately dropped because English-pivot translation degraded conversational Japanese quality), and settled on **PLaMo 3 Translate 0.8B Q4_K_M** with explicit NVIDIA Vulkan GPU selection (preventing hybrid laptops from accidentally choosing the integrated GPU) plus a compact-history CPU fallback.
+- **Fixing Long-Monologue Stalls**: Discovered that the default streaming session buffered continuous Japanese speech for too long without committing, so I replaced it with an independent **Silero VAD short-window segmenter** (352 ms pause cuts and 5.6 s lowest-energy dip cuts that preserve trailing speech seamlessly for the next segment).
+- **Calming Subtitle Flicker for Real Viewing**: Early live partials jumped too frequently while watching dialogue. I dropped volatile greedy `tail` tokens in favor of full-context `open` hypotheses, added trailing-ellipsis stripping, tuned clause-aware partial throttling (`1.2 s` onset, `1.5 s` steady cadence, `0.9 s` at Japanese clause punctuation, max 2 partials per segment), introduced a `1.2 s` reading grace period after each final line, and deduplicated punctuation-only `partial → final` updates so the model is not needlessly re-run.
+- **Native Windows Stability & Diagnostics**: Hardened WASAPI Process Loopback capture (automatic PCM conversion and silence synthesis on pause), multi-monitor DPI-aware overlay placement, deferred Win32 tray/menu actions to eliminate `RefCell` re-entrancy crashes, panic logging, and a Windows Job Object so `llama-server.exe` always shuts down cleanly with the app.
+- **Licensing Hygiene & User-Friendly Packaging**: Audited every model and crate license (replacing `zhconv`'s default `GPL-2.0-or-later` MediaWiki tables with `Apache-2.0` OpenCC tables), stripped local build paths from the distributed executable with `--remap-path-prefix` and `/PDBALTPATH`, and kept first-run downloaded `assets\` and `drama-sub.log` right next to the `.exe` for easy inspection and portability.
+
+---
+
 ## Features
 
 - **Per-Browser Audio Capture (WASAPI Process Loopback)**: Targets `chrome.exe`, `msedge.exe`, `firefox.exe`, or `brave.exe` process trees directly (48 kHz → 16 kHz mono resampling with silence synthesis on pause).
