@@ -1,0 +1,7 @@
+/target
+/assets
+/dist/*
+!/dist/drama-sub-bootstrap.exe
+/.tmp_downloads
+*.log
+*.pdb
