@@ -3,6 +3,8 @@
 A lightweight Windows 11 desktop application written in Rust that captures Japanese dialogue from a selected browser tab/process via **WASAPI Process Loopback**, transcribes it locally with **TinyASR**, translates it locally to Traditional Chinese with **PLaMo 3 Translate 0.8B** (`llama.cpp` Vulkan GPU / CPU fallback), and displays **Traditional Chinese subtitles** in a floating, movable, resizable Direct2D overlay.
 
 > **Built with PLaMo** — Local Japanese → Traditional Chinese translation is powered by [PLaMo 3 Translate 0.8B GGUF](https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF) by Preferred Networks, Inc. under the [PLaMo Community License](https://plamo.preferredai.jp/info/plamo-community-license-en).
+>
+> **macOS (Apple Silicon) version**: See [Keystone-sec/drama-sub-mac](https://github.com/Keystone-sec/drama-sub-mac) (Core Audio Process Tap + TinyASR + PLaMo 3 Translate 0.8B).
 
 ---
 
@@ -63,11 +65,11 @@ target\release\packer.exe
 
 This appends `./assets` (including locally copied Visual Studio CRT DLLs) to `dist\drama-sub.exe` as a SHA-256-verified tar overlay. If you redistribute a packed binary, you must comply with the PLaMo Community License (include a copy of the license and `"Built with PLaMo"` attribution) and Microsoft's Visual C++ redistributable terms.
 
-### 3. Direct Download from `dist/`
+### 3. Direct Download (GitHub Releases / `dist/`)
 
-If you want to try the app without installing Rust or building from source, you can download the clean standalone bootstrap binary directly from [`dist/drama-sub-bootstrap.exe`](dist/drama-sub-bootstrap.exe) (~3.6 MB, compiled purely from this repository's `MIT` / `Apache-2.0` Rust code with **zero** bundled third-party weights or Microsoft DLLs):
+If you want to try the app without installing Rust or building from source, download the clean standalone bootstrap binary from [GitHub Releases](https://github.com/Keystone-sec/drama-sub/releases/latest) or directly from [`dist/drama-sub-bootstrap.exe`](dist/drama-sub-bootstrap.exe) (~3.6 MB, compiled purely from this repository's `MIT` / `Apache-2.0` Rust code with **zero** bundled third-party weights or Microsoft DLLs):
 
-1. Download [`dist/drama-sub-bootstrap.exe`](dist/drama-sub-bootstrap.exe).
+1. Download `drama-sub-bootstrap.exe` from [GitHub Releases](https://github.com/Keystone-sec/drama-sub/releases/latest) (or [`dist/drama-sub-bootstrap.exe`](dist/drama-sub-bootstrap.exe)).
 2. Place it in any writable folder (for example, `C:\Tools\drama-sub\`, not `Program Files`).
 3. Run it — on first launch it automatically downloads the official models and `llama.cpp` Vulkan runtime into `assets\` next to the executable, and writes logs to `drama-sub.log` in the same folder. *(Install [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) only if not already present on your PC.)*
 
@@ -125,6 +127,17 @@ target\release\drama-sub.exe --bootstrap
 - **Resize**: Drag any edge or bottom-right corner grip.
 - **Hover toolbar**: `Browser` selector, `A-` / `A+` font size, `BG` opacity cycle, `Lock` (click-through mode), `X` close.
 - **System tray**: Switch/pause target browser, font size, background opacity, fade-out timeout, click-through lock, reset position, view log (`drama-sub.log` next to the exe), attribution (`Built with PLaMo`), and Exit.
+
+---
+
+## Uninstallation
+
+`drama-sub` writes **no Windows Registry entries** and installs **no background services**:
+
+1. Exit the app via the system tray (**Exit**), which also terminates `llama-server.exe`.
+2. Delete the folder containing `drama-sub-bootstrap.exe` (or `drama-sub.exe`), `assets\`, and `drama-sub.log`.
+3. *(Optional)* If you used a `packer`-built offline bundle or ran the app from a non-writable directory (fallback log), also delete `%LOCALAPPDATA%\drama-sub\`.
+4. *(Optional)* If you installed Microsoft Visual C++ Redistributable (x64) solely for this app, you can remove it in **Windows Settings → Apps → Installed Apps** (note that other Windows applications may also depend on it).
 
 ---
 
