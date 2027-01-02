@@ -12,7 +12,7 @@ A lightweight Windows 11 desktop application written in Rust that captures Japan
 
 This is my **first public demo project**. While AI tools helped accelerate initial scaffolding, getting a live Japanese-to-Traditional-Chinese subtitle overlay to run smoothly and reliably on my **8-year-old laptop** took significant hands-on testing, debugging, and iterative design:
 
-- **Model & Hardware Right-Sizing**: Started with PLaMo 3 Translate 2B, benchmarked a smaller two-hop offline ONNX NMT pipeline (`ja → en → zh`, ultimately dropped because English-pivot translation degraded conversational Japanese quality), and settled on **PLaMo 3 Translate 0.8B Q4_K_M** with explicit NVIDIA Vulkan GPU selection (preventing hybrid laptops from accidentally choosing the integrated GPU) plus a compact-history CPU fallback.
+- **Model & Hardware Right-Sizing**: Started with PLaMo 3 Translate 2B, benchmarked a smaller two-hop offline ONNX NMT pipeline (`ja → en → zh`, ultimately dropped because English-pivot translation degraded conversational Japanese quality), and settled on **PLaMo 3 Translate 0.8B Q4_K_M** with a 3-tier Vulkan backend (**discrete GPU → integrated GPU with shader warm-up → CPU fallback**) so older laptops can offload translation from CPU cores safely.
 - **Fixing Long-Monologue Stalls**: Discovered that the default streaming session buffered continuous Japanese speech for too long without committing, so I replaced it with an independent **Silero VAD short-window segmenter** (352 ms pause cuts and 5.6 s lowest-energy dip cuts that preserve trailing speech seamlessly for the next segment).
 - **Calming Subtitle Flicker for Real Viewing**: Early live partials jumped too frequently while watching dialogue. I dropped volatile greedy `tail` tokens in favor of full-context `open` hypotheses, added trailing-ellipsis stripping, tuned clause-aware partial throttling (`1.2 s` onset, `1.5 s` steady cadence, `0.9 s` at Japanese clause punctuation, max 2 partials per segment), introduced a `1.2 s` reading grace period after each final line, and deduplicated punctuation-only `partial → final` updates so the model is not needlessly re-run.
 - **Native Windows Stability & Diagnostics**: Hardened WASAPI Process Loopback capture (automatic PCM conversion and silence synthesis on pause), multi-monitor DPI-aware overlay placement, deferred Win32 tray/menu actions to eliminate `RefCell` re-entrancy crashes, panic logging, and a Windows Job Object so `llama-server.exe` always shuts down cleanly with the app.
@@ -91,22 +91,23 @@ Browser Process Tree (chrome / msedge / firefox / brave)
 
 ## GPU Acceleration & Fallback Logic
 
-`drama-sub` supports **NVIDIA GPUs via Vulkan** when present and automatically falls back to **CPU mode** otherwise (see [`translator_plamo.rs`](drama-sub/src/translator_plamo.rs)):
+`drama-sub` automatically selects the best available backend using a **3-tier priority order** (see [`translator_plamo.rs`](drama-sub/src/translator_plamo.rs)):
 
-1. On startup, it runs `llama-server.exe --list-devices` and searches available Vulkan devices for the first entry matching **`NVIDIA`**, **`RTX`**, or **`GeForce`** (case-insensitive).
-2. **If an NVIDIA GPU is found**: it explicitly pins that discrete GPU (`-dev Vulkan<N> -ngl 99`) so hybrid laptops (e.g., AMD Ryzen + NVIDIA RTX) never accidentally pick the integrated GPU, allocates a `2048`-token context (`-c 2048`), and keeps **2 turns** of rolling conversation history for finalized sentences.
-3. **If no NVIDIA GPU is found (CPU fallback)**: it intentionally skips integrated GPUs (such as AMD Radeon Vega or Intel iGPUs) and runs on **CPU** (`-ngl 0`) with a leaner `1024`-token context (`-c 1024`), clamps CPU threads to **2–4** (`-t`, preserving headroom for TinyASR), and keeps **1 turn** of compact rolling history on finalized sentences (streaming partials always use **0** history).
+1. On startup, it runs `llama-server.exe --list-devices` and filters out software Vulkan rasterizers (`llvmpipe`, `SwiftShader`, `Microsoft Basic Render Driver`).
+2. **Tier 1 — Discrete GPU (Vulkan)**: Prefers **NVIDIA** (`NVIDIA` / `RTX` / `GeForce` / `GTX` / `Quadro`), then other discrete GPUs (`Radeon RX` / `Radeon Pro` / `Arc A/B/Pro`). Runs `-dev Vulkan<N> -ngl 99 -c 2048` with **2 turns** of rolling history on finalized sentences so hybrid laptops never accidentally pick the integrated GPU.
+3. **Tier 2 — Integrated GPU (Vulkan)**: If no discrete GPU is found, uses the first hardware integrated GPU (e.g., AMD Radeon Vega / Intel Iris Xe / Intel UHD) with `-dev Vulkan<N> -ngl 99 -c 1024` and **1 turn** of history. During startup it runs a silent **1-token warm-up** to trigger one-time Vulkan shader compilation before playback begins — leaving CPU cores free for TinyASR and making history turns significantly faster than CPU-only.
+4. **Tier 3 — CPU Fallback**: If no hardware Vulkan GPU exists, if the iGPU fails startup/warm-up (e.g., older driver issues), or when `--cpu` is passed explicitly, it automatically falls back to **CPU** (`-ngl 0 -c 1024 -t 2..4` with **1 turn** of history on finalized sentences; **0** history on streaming partials).
 
 ---
 
 ## Expected Subtitle Latency
 
-End-to-end delay depends on whether an NVIDIA GPU is present and whether a sentence is short or continuous:
+End-to-end delay depends on the active backend tier and whether a sentence is short or continuous (integrated GPU figures measured on an AMD Ryzen 5 PRO 3500U / Vega 8 laptop after startup warm-up):
 
-| Utterance Type | NVIDIA GPU (e.g., RTX 3050 Laptop, Vulkan) | CPU-Only Fallback (e.g., 4-core Ryzen 5 3500U) |
-|---|---|---|
-| **Short lines (≤ 1.5 s)** *(~350 ms pause cut + ASR + translate)* | **~0.7 – 1.2 s** after the speaker pauses | **~1.8 – 3.5 s** after the speaker pauses |
-| **Longer / continuous speech (2 – 5.6 s)** *(first calm partial)* | **~1.5 – 2.2 s** after speech starts (updates up to 2× at clause breaks before final) | **~2.3 – 3.0 s** after speech starts *(partials use 0 history)* |
+| Utterance Type | Discrete NVIDIA GPU (e.g., RTX 3050 Laptop) | Integrated GPU (e.g., AMD Vega 8, Vulkan) | CPU-Only Fallback (e.g., 4-core Ryzen 5 3500U) |
+|---|---|---|---|
+| **Short lines (≤ 1.5 s)** *(~350 ms pause cut + ASR + translate)* | **~0.7 – 1.2 s** after pause | **~1.0 – 1.7 s** after pause *(~0.5 s translate, CPU free for ASR)* | **~1.8 – 3.5 s** after pause *(prompt eval spikes up to ~3 s with history)* |
+| **Longer / continuous speech (2 – 5.6 s)** *(first calm partial)* | **~1.5 – 2.2 s** after speech starts | **~1.8 – 2.5 s** after speech starts *(updates up to 2× before final)* | **~2.3 – 3.0 s** after speech starts *(partials use 0 history)* |
 
 Latency is intentionally balanced against readability: the app waits for at least **1.2 s** of speech and **8 characters** before showing a partial, caps partials at **2 per segment**, and enforces a **1.2 s reading grace period** after each final line so subtitles stay calm instead of flickering.
 
@@ -151,6 +152,7 @@ target\release\drama-sub.exe --bootstrap
 | `--list-browsers` | List detected browser root processes |
 | `--self-test` | Verify model loading, TinyASR VAD + Session, and WASAPI activation |
 | `--test-translate` | Start `llama-server.exe` and run a partial + 3-turn translation benchmark |
+| `--cpu` | Force CPU-only translation (skip discrete/integrated Vulkan GPUs) |
 | `--verify-bundle` | Verify SHA-256 footer on a `packer`-built single-EXE bundle |
 | `--no-translator` | Run capture + ASR without starting the translator |
 | `--demo-subtitle <text>` | Display a sample subtitle string immediately on launch |

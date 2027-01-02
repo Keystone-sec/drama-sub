@@ -24,7 +24,7 @@ use crate::logging::{log_error, log_info};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SYSTEM_PROMPT: &str = "[plamo-translate]\nsource_lang=ja\ntarget_lang=zh-hant";
-const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STDERR_LINES: usize = 40;
 
@@ -71,9 +71,53 @@ impl Drop for JobObject {
     }
 }
 
-/// Parse `llama-server.exe --list-devices` output and prefer the first NVIDIA Vulkan device
-/// so Ryzen+RTX laptops never accidentally choose the AMD iGPU. Returns `None` for CPU fallback.
-pub fn pick_vulkan_device(list_output: &str) -> Option<(String, String)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceTier {
+    DiscreteGpu,
+    IntegratedGpu,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickedVulkanDevice {
+    pub id: String,
+    pub description: String,
+    pub tier: DeviceTier,
+}
+
+fn is_software_vulkan_device(lower_desc: &str) -> bool {
+    lower_desc.contains("llvmpipe")
+        || lower_desc.contains("swiftshader")
+        || lower_desc.contains("microsoft basic")
+        || lower_desc.contains("warp")
+        || lower_desc.contains("cpu")
+}
+
+fn is_nvidia_discrete_device(lower_desc: &str) -> bool {
+    lower_desc.contains("nvidia")
+        || lower_desc.contains("rtx")
+        || lower_desc.contains("geforce")
+        || lower_desc.contains("gtx")
+        || lower_desc.contains("quadro")
+}
+
+fn is_other_discrete_device(lower_desc: &str) -> bool {
+    lower_desc.contains("radeon rx")
+        || lower_desc.contains("radeon pro")
+        || lower_desc.contains("arc a")
+        || lower_desc.contains("arc b")
+        || lower_desc.contains("arc pro")
+}
+
+/// Parse `llama-server.exe --list-devices` output and pick the best hardware Vulkan device:
+/// 1. NVIDIA discrete GPU (`DiscreteGpu`)
+/// 2. Other discrete GPU such as AMD Radeon RX / Intel Arc (`DiscreteGpu`)
+/// 3. Integrated hardware GPU (`IntegratedGpu`, excluding software rasterizers)
+/// Returns `None` for CPU fallback.
+pub fn pick_vulkan_device(list_output: &str) -> Option<PickedVulkanDevice> {
+    let mut best_nvidia: Option<PickedVulkanDevice> = None;
+    let mut best_other_discrete: Option<PickedVulkanDevice> = None;
+    let mut best_igpu: Option<PickedVulkanDevice> = None;
+
     for raw_line in list_output.lines() {
         let line = raw_line.trim();
         let Some((dev_id, desc)) = line.split_once(':') else {
@@ -89,11 +133,36 @@ pub fn pick_vulkan_device(list_output: &str) -> Option<(String, String)> {
             continue;
         }
         let lower = desc.to_ascii_lowercase();
-        if lower.contains("nvidia") || lower.contains("rtx") || lower.contains("geforce") {
-            return Some((dev_id.to_string(), desc.to_string()));
+        if is_software_vulkan_device(&lower) {
+            continue;
+        }
+
+        if is_nvidia_discrete_device(&lower) {
+            if best_nvidia.is_none() {
+                best_nvidia = Some(PickedVulkanDevice {
+                    id: dev_id.to_string(),
+                    description: desc.to_string(),
+                    tier: DeviceTier::DiscreteGpu,
+                });
+            }
+        } else if is_other_discrete_device(&lower) {
+            if best_other_discrete.is_none() {
+                best_other_discrete = Some(PickedVulkanDevice {
+                    id: dev_id.to_string(),
+                    description: desc.to_string(),
+                    tier: DeviceTier::DiscreteGpu,
+                });
+            }
+        } else if best_igpu.is_none() {
+            best_igpu = Some(PickedVulkanDevice {
+                id: dev_id.to_string(),
+                description: desc.to_string(),
+                tier: DeviceTier::IntegratedGpu,
+            });
         }
     }
-    None
+
+    best_nvidia.or(best_other_discrete).or(best_igpu)
 }
 
 /// Strip stray `<|plamo:...>` control tokens, normalize whitespace, and enforce Traditional Chinese.
@@ -350,8 +419,13 @@ pub fn check_vcpp_runtime_available(llama_dir: &Path) -> Result<()> {
 }
 
 impl PlamoTranslator {
-    pub fn start(assets: &AssetPaths) -> Result<Self> {
+    pub fn start(assets: &AssetPaths, force_cpu: bool) -> Result<Self> {
         check_vcpp_runtime_available(&assets.llama_dir)?;
+        if force_cpu {
+            log_info("CPU mode forced (--cpu)");
+            return Self::start_with_device(assets, None);
+        }
+
         let list_out = Command::new(&assets.llama_server)
             .arg("--list-devices")
             .current_dir(&assets.llama_dir)
@@ -373,7 +447,25 @@ impl PlamoTranslator {
             combined_devices.trim()
         ));
 
-        let picked_gpu = pick_vulkan_device(&combined_devices);
+        match pick_vulkan_device(&combined_devices) {
+            Some(dev) => match Self::start_with_device(assets, Some(&dev)) {
+                Ok(translator) => Ok(translator),
+                Err(err) => {
+                    log_error(format!(
+                        "Vulkan device {} ({}) failed to start/warm up: {err:#}; falling back to CPU",
+                        dev.id, dev.description
+                    ));
+                    Self::start_with_device(assets, None)
+                }
+            },
+            None => Self::start_with_device(assets, None),
+        }
+    }
+
+    fn start_with_device(
+        assets: &AssetPaths,
+        device: Option<&PickedVulkanDevice>,
+    ) -> Result<Self> {
         let port = pick_free_port()?;
         let job = JobObject::new_kill_on_close()?;
 
@@ -394,15 +486,24 @@ impl PlamoTranslator {
             .arg("-np")
             .arg("1");
 
-        let (backend, max_history_turns) = match &picked_gpu {
-            Some((dev_id, desc)) => {
+        let (backend, max_history_turns) = match device {
+            Some(dev) if dev.tier == DeviceTier::DiscreteGpu => {
                 cmd.arg("-dev")
-                    .arg(dev_id)
+                    .arg(&dev.id)
                     .arg("-ngl")
                     .arg("99")
                     .arg("-c")
                     .arg("2048");
-                (format!("GPU ({dev_id}: {desc})"), 2)
+                (format!("Discrete GPU ({}: {})", dev.id, dev.description), 2)
+            }
+            Some(dev) => {
+                cmd.arg("-dev")
+                    .arg(&dev.id)
+                    .arg("-ngl")
+                    .arg("99")
+                    .arg("-c")
+                    .arg("1024");
+                (format!("Integrated GPU ({}: {})", dev.id, dev.description), 1)
             }
             None => {
                 let threads = std::thread::available_parallelism()
@@ -450,7 +551,26 @@ impl PlamoTranslator {
         };
 
         this.wait_until_ready()?;
+        if device.is_some()
+            && let Err(err) = this.warmup_gpu()
+        {
+            this.stop();
+            return Err(err);
+        }
         Ok(this)
+    }
+
+    /// Run a silent 1-token inference to trigger one-time Vulkan shader JIT compilation
+    /// during startup and verify the GPU driver can execute inference cleanly.
+    fn warmup_gpu(&mut self) -> Result<()> {
+        let t0 = Instant::now();
+        let _ = self.send_completion("あ", false, 2)?;
+        log_info(format!(
+            "Vulkan warm-up OK ({}) in {} ms",
+            self.backend,
+            t0.elapsed().as_millis()
+        ));
+        Ok(())
     }
 
     fn wait_until_ready(&mut self) -> Result<()> {
@@ -600,17 +720,45 @@ Available devices:
   Vulkan1: NVIDIA GeForce RTX 3050 Laptop GPU (4096 MiB, 3900 MiB free)
 ";
         let picked = pick_vulkan_device(sample).expect("should pick NVIDIA");
-        assert_eq!(picked.0, "Vulkan1");
-        assert!(picked.1.contains("RTX 3050"));
+        assert_eq!(picked.id, "Vulkan1");
+        assert_eq!(picked.tier, DeviceTier::DiscreteGpu);
+        assert!(picked.description.contains("RTX 3050"));
     }
 
     #[test]
-    fn returns_none_for_amd_only_or_empty() {
+    fn picks_igpu_when_no_discrete_gpu() {
         let amd_only = "\
 Available devices:
   Vulkan0: AMD Radeon(TM) Vega 8 Graphics (2048 MiB, 1800 MiB free)
 ";
-        assert!(pick_vulkan_device(amd_only).is_none());
+        let picked = pick_vulkan_device(amd_only).expect("should pick Vega 8 iGPU");
+        assert_eq!(picked.id, "Vulkan0");
+        assert_eq!(picked.tier, DeviceTier::IntegratedGpu);
+        assert!(picked.description.contains("Vega 8"));
+    }
+
+    #[test]
+    fn picks_discrete_amd_over_igpu() {
+        let sample = "\
+Available devices:
+  Vulkan0: AMD Radeon(TM) Graphics (2048 MiB, 1800 MiB free)
+  Vulkan1: AMD Radeon RX 7600 (8192 MiB, 7900 MiB free)
+";
+        let picked = pick_vulkan_device(sample).expect("should pick RX 7600");
+        assert_eq!(picked.id, "Vulkan1");
+        assert_eq!(picked.tier, DeviceTier::DiscreteGpu);
+        assert!(picked.description.contains("RX 7600"));
+    }
+
+    #[test]
+    fn ignores_software_vulkan_rasterizers() {
+        let sw_only = "\
+Available devices:
+  Vulkan0: llvmpipe (LLVM 17.0.6, 256 bits)
+  Vulkan1: Microsoft Basic Render Driver
+  Vulkan2: SwiftShader Device (Subzero)
+";
+        assert!(pick_vulkan_device(sw_only).is_none());
         assert!(pick_vulkan_device("").is_none());
     }
 

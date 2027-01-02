@@ -40,6 +40,7 @@ struct CliArgs {
     verify_bundle: bool,
     test_translate: bool,
     bootstrap: bool,
+    force_cpu: bool,
     no_translator: bool,
     demo_subtitle: Option<String>,
     smoke_ui_ms: Option<u64>,
@@ -53,6 +54,7 @@ fn parse_args() -> Result<CliArgs> {
         verify_bundle: false,
         test_translate: false,
         bootstrap: false,
+        force_cpu: false,
         no_translator: false,
         demo_subtitle: None,
         smoke_ui_ms: None,
@@ -71,6 +73,7 @@ fn parse_args() -> Result<CliArgs> {
             "--verify-bundle" => cfg.verify_bundle = true,
             "--test-translate" => cfg.test_translate = true,
             "--bootstrap" => cfg.bootstrap = true,
+            "--cpu" => cfg.force_cpu = true,
             "--no-translator" => cfg.no_translator = true,
             "--demo-subtitle" => {
                 cfg.demo_subtitle = Some(args.next().context("--demo-subtitle requires text")?);
@@ -123,11 +126,11 @@ fn run_cli_verify_bundle() -> Result<()> {
     }
 }
 
-fn run_cli_test_translate(dev_assets: Option<&std::path::Path>) -> Result<()> {
+fn run_cli_test_translate(dev_assets: Option<&std::path::Path>, force_cpu: bool) -> Result<()> {
     println!("=== drama-sub PLaMo 3 Translate 0.8B test ===");
     let assets = resolve_assets(dev_assets, true, |msg| println!("[assets] {msg}"))?;
     let t0 = Instant::now();
-    let mut translator = PlamoTranslator::start(&assets)?;
+    let mut translator = PlamoTranslator::start(&assets, force_cpu)?;
     println!(
         "Started llama-server ({}) in {:.2}s",
         translator.backend_label(),
@@ -271,7 +274,7 @@ fn main() -> Result<()> {
         return run_cli_bootstrap(args.no_translator);
     }
     if args.test_translate {
-        return run_cli_test_translate(args.dev_assets.as_deref());
+        return run_cli_test_translate(args.dev_assets.as_deref(), args.force_cpu);
     }
     if args.self_test {
         return run_cli_self_test(args.dev_assets.as_deref());
@@ -280,6 +283,7 @@ fn main() -> Result<()> {
     log_info("Starting drama-sub UI");
 
     let dev_assets = args.dev_assets.clone();
+    let force_cpu = args.force_cpu;
     let no_translator = args.no_translator;
     let smoke_ui_ms = args.smoke_ui_ms;
 
@@ -340,9 +344,14 @@ fn main() -> Result<()> {
                 log_info("Translator disabled (--no-translator).");
                 None
             } else {
-                ui.status("Starting PLaMo 0.8B translator...");
+                let status_msg = if force_cpu {
+                    "Starting PLaMo 0.8B (CPU)..."
+                } else {
+                    "Starting & warming up PLaMo 0.8B..."
+                };
+                ui.status(status_msg);
                 let t0 = Instant::now();
-                match PlamoTranslator::start(&assets) {
+                match PlamoTranslator::start(&assets, force_cpu) {
                     Ok(t) => {
                         log_info(format!(
                             "PLaMo 0.8B translator ready ({}) in {:.2}s",
