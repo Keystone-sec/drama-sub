@@ -89,6 +89,42 @@ Browser Process Tree (chrome / msedge / firefox / brave)
 
 ---
 
+## GPU Acceleration & Fallback Logic
+
+`drama-sub` supports **NVIDIA GPUs via Vulkan** when present and automatically falls back to **CPU mode** otherwise (see [`translator_plamo.rs`](drama-sub/src/translator_plamo.rs)):
+
+1. On startup, it runs `llama-server.exe --list-devices` and searches available Vulkan devices for the first entry matching **`NVIDIA`**, **`RTX`**, or **`GeForce`** (case-insensitive).
+2. **If an NVIDIA GPU is found**: it explicitly pins that discrete GPU (`-dev Vulkan<N> -ngl 99`) so hybrid laptops (e.g., AMD Ryzen + NVIDIA RTX) never accidentally pick the integrated GPU, allocates a `2048`-token context (`-c 2048`), and keeps **2 turns** of rolling conversation history for finalized sentences.
+3. **If no NVIDIA GPU is found (CPU fallback)**: it intentionally skips integrated GPUs (such as AMD Radeon Vega or Intel iGPUs) and runs on **CPU** (`-ngl 0`) with a leaner `1024`-token context (`-c 1024`), clamps CPU threads to **2–4** (`-t`, preserving headroom for TinyASR), and keeps **1 turn** of compact rolling history on finalized sentences (streaming partials always use **0** history).
+
+---
+
+## Expected Subtitle Latency
+
+End-to-end delay depends on whether an NVIDIA GPU is present and whether a sentence is short or continuous:
+
+| Utterance Type | NVIDIA GPU (e.g., RTX 3050 Laptop, Vulkan) | CPU-Only Fallback (e.g., 4-core Ryzen 5 3500U) |
+|---|---|---|
+| **Short lines (≤ 1.5 s)** *(~350 ms pause cut + ASR + translate)* | **~0.7 – 1.2 s** after the speaker pauses | **~1.8 – 3.5 s** after the speaker pauses |
+| **Longer / continuous speech (2 – 5.6 s)** *(first calm partial)* | **~1.5 – 2.2 s** after speech starts (updates up to 2× at clause breaks before final) | **~2.3 – 3.0 s** after speech starts *(partials use 0 history)* |
+
+Latency is intentionally balanced against readability: the app waits for at least **1.2 s** of speech and **8 characters** before showing a partial, caps partials at **2 per segment**, and enforces a **1.2 s reading grace period** after each final line so subtitles stay calm instead of flickering.
+
+---
+
+## Limitations & Accuracy
+
+Live local translation has natural trade-offs compared with offline human-edited subtitles or large cloud LLMs:
+
+- **Japanese word order & late negation**: Because Japanese verbs and negations (`〜ない` / `〜ません`) typically arrive at the end of a sentence, a mid-sentence partial translation may shift wording or reverse meaning once the speaker finishes.
+- **Compact 0.8B model & short context**: PLaMo 3 Translate 0.8B (`Q4_K_M`) only sees **1–2** prior finalized turns (**0** on partials). Omitted Japanese subjects/pronouns, character names, slang, puns, idioms, and domain-specific terms can be mistranslated or lose consistency across scenes.
+- **ASR sensitivity to drama audio**: Loud background music, sound effects, whispering, shouting, fast overlapping dialogue, regional dialects, and Japanese homophones can cause TinyASR transcription mistakes that propagate directly into the Chinese subtitle.
+- **Forced 5.6 s cuts on non-stop speech**: When a speaker talks continuously without a ~350 ms pause (or over heavy BGM), the segmenter cuts at the lowest-energy dip within 5.6 s, which can occasionally split a clause awkwardly across two lines.
+- **No speaker diarization**: Captures a single mixed browser audio stream and does not distinguish who is speaking when multiple voices overlap.
+- **Queue shedding on slower CPUs**: Under CPU-only fallback during rapid back-to-back dialogue, the translator queue intentionally drops stale queued finals (cap = 2) to stay caught up with live playback rather than falling progressively behind.
+
+---
+
 ## Requirements & Build
 
 - **OS**: Windows 11 (x64)
@@ -138,6 +174,12 @@ target\release\drama-sub.exe --bootstrap
 2. Delete the folder containing `drama-sub-bootstrap.exe` (or `drama-sub.exe`), `assets\`, and `drama-sub.log`.
 3. *(Optional)* If you used a `packer`-built offline bundle or ran the app from a non-writable directory (fallback log), also delete `%LOCALAPPDATA%\drama-sub\`.
 4. *(Optional)* If you installed Microsoft Visual C++ Redistributable (x64) solely for this app, you can remove it in **Windows Settings → Apps → Installed Apps** (note that other Windows applications may also depend on it).
+
+---
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for the local-first privacy design and vulnerability reporting policy.
 
 ---
 
